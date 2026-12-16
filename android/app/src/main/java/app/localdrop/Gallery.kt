@@ -96,6 +96,18 @@ object Gallery {
         }.getOrElse { "Received, but Gallery saving failed. Originals are safe in LocalDrop Preferences." }
     }
 
+    /**
+     * LocalDrop keeps only the most recent received batch. Everything else in the private
+     * inbox (older batches, leftovers of interrupted transfers) is removed, so the inbox
+     * never fills up. Gallery copies are separate and are not touched.
+     */
+    @Synchronized fun keepLatestOnly(context: Context) {
+        val entries = File(context.filesDir, "inbox").listFiles() ?: return
+        val latest = entries.filter { File(it, "receipt.json").isFile }
+            .maxByOrNull { File(it, "receipt.json").lastModified() }
+        entries.filter { it != latest }.forEach { it.deleteRecursively() }
+    }
+
     fun saveExisting(context: Context): Int = File(context.filesDir, "inbox").listFiles()
         ?.filter { File(it, "receipt.json").isFile }
         ?.sumOf { save(context, JSONObject(File(it, "receipt.json").readText())) } ?: 0

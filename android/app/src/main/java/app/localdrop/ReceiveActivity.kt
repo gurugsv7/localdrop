@@ -80,7 +80,7 @@ class ReceiveActivity : Activity() {
         status.text = "Receiving from your laptop…"
         val folder = File(filesDir, "inbox").absolutePath
         Thread {
-            val result = try { Native.pull(pairing, folder) }
+            val result = try { Gallery.keepLatestOnly(this); Native.pull(pairing, folder).also { Gallery.keepLatestOnly(this) } }
                 catch (_: Exception) { "error:unavailable" }
             val exported = try { Gallery.summary(applicationContext, result) }
                 finally { receiving.set(false) }

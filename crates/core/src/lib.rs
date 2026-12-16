@@ -245,24 +245,31 @@ pub async fn discover(pair: &Pairing) -> Result<SocketAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.set_broadcast(true)?;
     let query = format!("localdrop/1 {}", pair.id);
-    let targets = broadcast_targets();
     let mut buf = [0; 128];
-    // Two rounds tolerate a dropped datagram on busy or power-saving radios.
-    for round in 0..2 {
+    // Round 1 broadcasts. Round 2 repeats them and also asks every address on each
+    // local subnet directly, for routers that drop broadcasts between clients and
+    // for power-saving radios that miss them. A laptop whose DHCP address changed
+    // since pairing is still found that way.
+    for round in 0..2u64 {
+        let mut targets = broadcast_targets();
+        if round == 1 {
+            targets.extend(subnet_hosts());
+        }
         for t in &targets {
-            // One unreachable interface must not stop the others.
+            // One unreachable interface or host must not stop the others.
             let _ = socket.send_to(query.as_bytes(), (*t, DISCOVERY_PORT)).await;
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500 + 250 * round);
-        while let Ok(Ok((n, from))) =
-            tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600 + 900 * round);
+        while let Ok(received) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
         {
+            // Windows reports bounced datagrams as receive errors; keep listening.
+            let Ok((n, from)) = received else { continue };
             if is_local(from.ip()) && &buf[..n] == query.as_bytes() {
                 return Ok(SocketAddr::new(from.ip(), pair.port));
             }
         }
     }
-    // Last resort: the address recorded at pairing time, in case broadcasts are filtered.
+    // Last resort: the address recorded at pairing time.
     if let Ok(ip) = pair.host.parse::<IpAddr>() {
         if is_local(ip) {
             return Ok(SocketAddr::new(ip, pair.port));
@@ -270,14 +277,84 @@ pub async fn discover(pair: &Pairing) -> Result<SocketAddr> {
     }
     anyhow::bail!("Laptop not found. Connect both devices to the same Wi-Fi or hotspot")
 }
+/// Every host address on each local IPv4 subnet of /22 or smaller, excluding our own.
+pub fn subnet_hosts() -> Vec<Ipv4Addr> {
+    let mut hosts = Vec::new();
+    for (ip, mask) in ipv4_interfaces() {
+        let m = u32::from(mask);
+        if ip.is_loopback()
+            || !is_local(IpAddr::V4(ip))
+            || m.count_ones() < 22
+            || m.count_ones() > 30
+        {
+            continue;
+        }
+        let net = u32::from(ip) & m;
+        for h in (net + 1)..(net | !m) {
+            let host = Ipv4Addr::from(h);
+            if host != ip && !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
+}
 pub async fn advertise(id: String) -> Result<()> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).await?;
+    answer_discovery(socket, id).await
+}
+/// True when this machine's discovery responder answers a loopback query for `id`.
+/// Used as a watchdog so a responder that stopped for any reason gets restarted.
+pub async fn discovery_answers(id: &str) -> bool {
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await else {
+        return false;
+    };
+    let query = format!("localdrop/1 {id}");
+    let mut buf = [0; 128];
+    for _ in 0..3 {
+        if socket
+            .send_to(query.as_bytes(), (Ipv4Addr::LOCALHOST, DISCOVERY_PORT))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
+        while let Ok(received) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
+        {
+            if matches!(received, Ok((n, _)) if &buf[..n] == query.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+/// Answers discovery queries on `socket` until it fails repeatedly.
+///
+/// Errors are per datagram and must not end discovery. On Windows, a reply that
+/// bounced because the asker had already closed its socket (it took an earlier
+/// answer, or gave up) surfaces as `ConnectionReset` on the *next* receive. Ending
+/// the loop there silently stopped the laptop answering until LocalDrop restarted.
+pub async fn answer_discovery(socket: UdpSocket, id: String) -> Result<()> {
     let expected = format!("localdrop/1 {id}");
     let mut buf = [0; 128];
+    let mut failures = 0u32;
     loop {
-        let (n, from) = socket.recv_from(&mut buf).await?;
+        let (n, from) = match socket.recv_from(&mut buf).await {
+            Ok(received) => {
+                failures = 0;
+                received
+            }
+            Err(e) => {
+                failures += 1;
+                // A socket that keeps failing is broken; let the caller rebind it.
+                ensure!(failures < 64, "Discovery socket failed: {e}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+        };
         if is_local(from.ip()) && &buf[..n] == expected.as_bytes() {
-            socket.send_to(expected.as_bytes(), from).await?;
+            let _ = socket.send_to(expected.as_bytes(), from).await;
         }
     }
 }
@@ -414,6 +491,32 @@ pub async fn acknowledge(session: &mut Session) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+    #[tokio::test]
+    async fn discovery_survives_a_bounced_reply() -> Result<()> {
+        let responder = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = responder.local_addr()?;
+        let task = tokio::spawn(answer_discovery(responder, "abc".into()));
+        let query = b"localdrop/1 abc";
+        // An asker that leaves before the reply arrives makes that reply bounce.
+        let gone = UdpSocket::bind("127.0.0.1:0").await?;
+        gone.send_to(query, addr).await?;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asker = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut buf = [0; 64];
+        for _ in 0..3 {
+            asker.send_to(query, addr).await?;
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(500), asker.recv_from(&mut buf)).await
+            {
+                assert_eq!(&buf[..n], query);
+                assert!(!task.is_finished());
+                task.abort();
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Responder stopped answering after a bounced reply")
+    }
     #[test]
     fn validates_untrusted_metadata() {
         let mut m = Manifest {

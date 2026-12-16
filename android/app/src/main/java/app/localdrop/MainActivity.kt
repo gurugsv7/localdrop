@@ -165,7 +165,7 @@ class MainActivity : Activity(), SensorEventListener {
         if(!preferences.contains("pair")){message("Pair your laptop first");showPreferences(true);return}
         status.text="Checking your laptop…"
         Thread{
-            val result=runCatching{Native.pull(preferences.getString("pair","")!!,File(filesDir,"inbox").absolutePath)}.getOrElse{"error:${it.message}"}
+            val result=runCatching{Gallery.keepLatestOnly(this);Native.pull(preferences.getString("pair","")!!,File(filesDir,"inbox").absolutePath).also{Gallery.keepLatestOnly(this)}}.getOrElse{"error:${it.message}"}
             val exported=Gallery.summary(applicationContext,result)
             runOnUiThread{
                 if(isFinishing||isDestroyed)return@runOnUiThread

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.1 — 2026-12-16 (Android and Windows)
+
+- Fix "Laptop unavailable" appearing after LocalDrop had worked once. On Windows,
+  a discovery reply that bounced (the phone had already taken an earlier answer)
+  made the laptop's discovery responder stop for good until LocalDrop restarted.
+  The responder now ignores per-packet errors, and both the responder and the
+  receiver restart themselves if they ever stop.
+- Android discovery's second round also asks every address on the local subnet
+  directly, so it still finds the laptop when the router drops broadcasts or the
+  laptop's DHCP address changed since pairing. The wait is longer (up to ~2 s).
+- The laptop checks its own discovery responder every 30 s and restarts it if
+  it stops answering.
+- Android keeps only the latest received batch in its private inbox, so Receive
+  no longer stops at "Cache limit reached". Older batches are removed before and
+  after each Receive; copies already saved to Gallery are not touched.
+- Windows likewise keeps only the latest received batch: after each transfer is
+  copied to the clipboard, older received batches are removed.
+
 ## 0.4.0 — 2026-11-21 (Android and Windows)
 
 - Pairing no longer depends on the Wi-Fi it was made on. Android discovery now

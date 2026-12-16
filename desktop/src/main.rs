@@ -66,6 +66,20 @@ fn used(path: &std::path::Path) -> u64 {
         })
         .sum()
 }
+/// LocalDrop keeps only the latest received batch. Older batches and leftovers of
+/// interrupted transfers are removed, so the received folder never grows. Entries are
+/// removed without following links.
+fn keep_only(root: &std::path::Path, id: &str) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if entry.file_name() == std::ffi::OsStr::new(id) {
+            continue;
+        }
+        let _ = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(entry.path()),
+            _ => std::fs::remove_file(entry.path()),
+        };
+    }
+}
 fn history(root: &std::path::Path) -> Vec<Manifest> {
     history_limit(root, 50)
 }
@@ -363,19 +377,49 @@ fn save(s: &Shared) -> Result<()> {
     std::fs::rename(tmp, path)?;
     Ok(())
 }
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 async fn serve(state: State) -> Result<()> {
     let (pair, root) = {
         let s = state.lock().unwrap();
         (s.config.pairing.clone(), s.root.join("received"))
     };
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
-    let discovery = tokio::spawn(advertise(pair.id.clone()));
-    if discovery.is_finished() {
-        state.lock().unwrap().status = "Discovery failed; use paired address".into();
-    }
+    // The phone finds the laptop through this responder. Keep it alive for the life
+    // of the receiver: rebind after any failure instead of going silent.
+    let discovery = {
+        let id = pair.id.clone();
+        tokio::spawn(async move {
+            loop {
+                let responder = tokio::spawn(advertise(id.clone()));
+                // Watchdog: ask our own responder over loopback; restart it if it
+                // ended or stopped answering for any reason.
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if responder.is_finished() || !discovery_answers(&id).await {
+                        responder.abort();
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    };
+    let _discovery = AbortOnDrop(discovery);
     // One active transfer bounds RAM, disk contention and clipboard ownership.
     loop {
-        let (socket, addr) = listener.accept().await?;
+        // Accept errors (e.g. a peer resetting mid-handshake) are per connection.
+        let (socket, addr) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         if !is_local(addr.ip()) {
             continue;
         }
@@ -457,6 +501,7 @@ async fn serve(state: State) -> Result<()> {
             let (m, paths) =
                 receive_batch_limited(&mut session, &root, cap.saturating_sub(used(&root))).await?;
             clipboard::publish(&m, &paths)?;
+            keep_only(&root, &m.id);
             {
                 let mut s = state.lock().unwrap();
                 s.status = if paths.is_empty() {
@@ -571,8 +616,12 @@ fn main() {
             }
             let s = state.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = serve(s.clone()).await {
-                    s.lock().unwrap().status = format!("Receiver stopped: {e}");
+                // Restart the receiver if it ever stops, e.g. the port was briefly busy.
+                loop {
+                    if let Err(e) = serve(s.clone()).await {
+                        s.lock().unwrap().status = format!("Receiver restarting: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             });
             if fresh || !std::env::args().any(|a| a == "--tray") {
